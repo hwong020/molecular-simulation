@@ -1,5 +1,3 @@
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
 import mdtraj as md
 import os
 import itertools
@@ -12,105 +10,121 @@ import time
 start_time = time.time()
 
 # ========== Parameters ==========
-cutoff = 0.4
-threshold = 0.5
-progress_steps = 100
-num_clusters = 4
-max_residue_distance = 10
+cutoff = 0.4    # nm for contact
+threshold = 0.5 # occupancy threshold for filtering
+progress_steps = 100  # % steps to show
 
 # ========== Paths ==========
 script_dir = os.path.dirname(os.path.abspath(__file__))
 src_dir = os.path.join(script_dir, "..", "src")
 
 # ========== Load Trajectories ==========
-traj_bound = md.load(os.path.join(src_dir, "md_skip_gr_ligand.xtc"),
+print("Loading trajectories...")
+traj_bound = md.load(os.path.join(src_dir, "md_skip_gr_ligand.xtc"), # Bound = ligand attached
                      top=os.path.join(src_dir, "gr_ligand.pdb"))
-traj_unbound = md.load(os.path.join(src_dir, "md_skip_gr_only.xtc"),
+traj_unbound = md.load(os.path.join(src_dir, "md_skip_gr_only.xtc"), # Unbound = ligand absent
                        top=os.path.join(src_dir, "gr_only.pdb"))
 
 # ========== Chain Selection ==========
-protein_bound = traj_bound.atom_slice(traj_bound.topology.select("protein and chainid 1"))
-protein_unbound = traj_unbound.atom_slice(traj_unbound.topology.select("protein and chainid 0"))
+protein_bound = traj_bound.atom_slice(
+    traj_bound.topology.select("protein and chainid 1"))  # Chain B
 
-# ========== Residue Matching ==========
+protein_unbound = traj_unbound.atom_slice(
+    traj_unbound.topology.select("protein and chainid 0"))  # Chain A
+
+# ========== Structural Debug Check ==========
+print("=== Structural Debug Check ===")
+print(f"Selected from gr_ligand (chain B): {protein_bound.n_atoms} atoms, {len(list(protein_bound.topology.residues))} residues")
+print(f"Selected from gr_only (chain A): {protein_unbound.n_atoms} atoms, {len(list(protein_unbound.topology.residues))} residues")
+print()
+
+# ========== Residue Matching Function ==========
 def get_residue_dict(topology):
-    return {(res.chain.index, res.resSeq): res for res in topology.residues}
+    res_dict = {}
+    for res in topology.residues:
+        chain_id = res.chain.index
+        res_id = res.resSeq
+        res_dict[(chain_id, res_id)] = res
+    return res_dict
 
 res_dict_bound = get_residue_dict(protein_bound.topology)
 res_dict_unbound = get_residue_dict(protein_unbound.topology)
 matched_keys = sorted(set(res_dict_bound.keys()) & set(res_dict_unbound.keys()))
+
 residues_bound = [res_dict_bound[k] for k in matched_keys]
 residues_unbound = [res_dict_unbound[k] for k in matched_keys]
-residue_labels = [f"{res.name}{res.resSeq}_chain{res.chain.index}" for res in residues_bound]
 residue_pairs = list(itertools.combinations(range(len(matched_keys)), 2))
 
-# ========== Contact Occupancy ==========
+print(f"Matched residues: {len(matched_keys)}")
+print(f"Total residue pairs: {len(residue_pairs)}")
+
+with open("matched_residues.txt", "w") as f:
+    for idx, key in enumerate(matched_keys):
+        f.write(f"{idx}: Chain {key[0]}, ResSeq {key[1]}\n")
+
+# ========== Optimized Contact Occupancy Function ==========
 def contact_occupancy_fast(traj, residues, pairs, cutoff_nm, label):
+    print(f"\nComputing contact occupancy ({label}) [fast]...")
     n_frames = traj.n_frames
     occupancies = {}
+
     progress_intervals = max(1, len(pairs) // progress_steps)
     for idx, (i, j) in enumerate(pairs):
         if idx % progress_intervals == 0:
-            print(f"[{label}] Progress: {idx * 100 // len(pairs)}%")
-        atoms1 = [a.index for a in residues[i].atoms if a.element.symbol != "H"]
-        atoms2 = [a.index for a in residues[j].atoms if a.element.symbol != "H"]
+            print(f"Progress: {idx * 100 // len(pairs)}%")
+
+        res1 = residues[i]
+        res2 = residues[j]
+
+        atoms1 = [a.index for a in res1.atoms if a.element.symbol != "H"]
+        atoms2 = [a.index for a in res2.atoms if a.element.symbol != "H"]
+
         if not atoms1 or not atoms2:
             continue
+
         atom_pairs = np.array(list(itertools.product(atoms1, atoms2)))
         distances = md.compute_distances(traj, atom_pairs)
         contact_frames = np.any(distances < cutoff_nm, axis=1)
         occupancy = np.sum(contact_frames) / n_frames
+
         if occupancy > 0:
             occupancies[(i, j)] = occupancy
+
+    print("Progress: 100% (done)")
     return occupancies
 
+# ========== Compute Occupancies ==========
 occ_bound = contact_occupancy_fast(protein_bound, residues_bound, residue_pairs, cutoff, "bound")
 occ_unbound = contact_occupancy_fast(protein_unbound, residues_unbound, residue_pairs, cutoff, "unbound")
 
-# ========== Filter and Build Difference Matrix ==========
+# ========== Filter by Occupancy Threshold ==========
+filtered_pairs = [
+    pair for pair in residue_pairs
+    if occ_bound.get(pair, 0) > threshold or occ_unbound.get(pair, 0) > threshold
+]
+print(f"Filtered to {len(filtered_pairs)} pairs with occupancy > {threshold}")
+
+
+# ========== Difference Matrix ==========
 n_res = len(matched_keys)
 diff_matrix = np.zeros((n_res, n_res))
-for (i, j) in residue_pairs:
+for (i, j) in filtered_pairs:
     delta = occ_unbound.get((i, j), 0) - occ_bound.get((i, j), 0)
     diff_matrix[i, j] = delta
-    diff_matrix[j, i] = delta
+    diff_matrix[j, i] = delta  # symmetric
 
-# ========== Select High-Difference Residues ==========
-residue_scores = np.sum(np.abs(diff_matrix), axis=1)
-significant_indices = np.where(residue_scores > np.percentile(residue_scores, 75))[0]
-diff_submatrix = diff_matrix[significant_indices][:, significant_indices]
-labels_sub = [residue_labels[i] for i in significant_indices]
-
-# ========== Dimensionality Reduction & Clustering ==========
-pca = PCA(n_components=2)
-X_pca = pca.fit_transform(diff_submatrix)
-kmeans = KMeans(n_clusters=num_clusters, random_state=42, n_init="auto")
-cluster_labels = kmeans.fit_predict(X_pca)
-
-# ========== Heatmap ==========
+# ========== Plot Heatmap ==========
 plt.figure(figsize=(10, 8))
-sns.heatmap(diff_submatrix, cmap="bwr", center=0, square=True,
-            xticklabels=False, yticklabels=False, cbar=False)
-plt.title("Residue Contact Difference Clusters (PCA + KMeans)")
+sns.heatmap(diff_matrix, cmap="bwr", center=0, square=True,
+            cbar_kws={"label": "Unbound - Bound Occupancy"})
+plt.title("Residue Contact Occupancy Difference Heatmap")
+plt.xlabel("Residue Index")
+plt.ylabel("Residue Index")
 plt.tight_layout()
-plt.savefig("heatmap_diff_clusters_only.png", dpi=300)
-plt.close()
+plt.savefig("contact_diff_heatmap.png", dpi=300)
+plt.show()
 
-# ========== Filter Close High-Difference Pairs ==========
-close_pairs = []
-for i in range(len(significant_indices)):
-    for j in range(i + 1, len(significant_indices)):
-        idx1 = significant_indices[i]
-        idx2 = significant_indices[j]
-        delta = abs(diff_matrix[idx1, idx2])
-        if delta > threshold and abs(idx1 - idx2) <= max_residue_distance:
-            close_pairs.append((idx1, idx2, delta))
-
-with open("significant_close_pairs.txt", "w") as f:
-    f.write("Index1\tIndex2\tDelta\tLabel1\tLabel2\n")
-    for i, j, delta in sorted(close_pairs, key=lambda x: -x[2]):
-        f.write(f"{i}\t{j}\t{delta:.3f}\t{residue_labels[i]}\t{residue_labels[j]}\n")
 
 # ========== End Timer ==========
 end_time = time.time()
-print(f"Total execution time: {end_time - start_time:.2f} seconds")
+print(f"\nTotal execution time: {end_time - start_time:.2f} seconds")
