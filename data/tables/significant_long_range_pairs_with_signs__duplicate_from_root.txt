@@ -1,0 +1,1 @@
+Index1	Index2	Delta(B-U)	|Delta|	Label1	Label2

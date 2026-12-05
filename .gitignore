@@ -1,0 +1,6 @@
+
+*.pse
+*.xtc
+*.trr
+__pycache__/
+output.txt
